@@ -146,3 +146,22 @@ def test_gap_zero_padding():
 def test_far_apart_id_series_are_not_one_giant_gap():
     g = quality.find_sequence_gaps(["ORD-1001", "ORD-1003", "ORD-2001", "ORD-2002"])
     assert len(g) == 1 and g[0]["missing_ids"] == ["ORD-1002"]
+
+def test_dashboard_sample_workflow(client):
+    dashboard = client.get("/")
+    assert dashboard.status_code == 200
+    assert "Try sample data" in dashboard.text
+    sample = client.get("/sample.csv")
+    assert sample.status_code == 200
+    uploaded = up(client, "sample_orders.csv", sample.content)
+    assert uploaded.status_code == 201
+    metrics = uploaded.json()
+    assert (metrics["rows_received"], metrics["rows_inserted"], metrics["rows_rejected"]) == (66, 59, 5)
+    assert metrics["duplicates_skipped"] == 2
+    upload_id = metrics["id"]
+    report = client.get(f"/reports/uploads/{upload_id}").json()["report"]
+    assert report["summary"]["total_records"] == 59
+    assert "ORD-1010" in report["data_quality"]["sequence_gaps"][0]["missing_ids"]
+    assert client.get(f"/records?upload_id={upload_id}&page_size=10").json()["total"] == 59
+    assert client.get(f"/uploads/{upload_id}/issues?severity=error").json()["total"] >= 5
+    assert client.get(f"/reports/export/issues?fmt=csv&upload_id={upload_id}").status_code == 200

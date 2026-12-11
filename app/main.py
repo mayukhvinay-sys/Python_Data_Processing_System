@@ -2,10 +2,11 @@
 import io
 from contextlib import asynccontextmanager
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -25,6 +26,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Data Processing System", version="1.0.0",
               description="Upload CSV/Excel sales data, clean and validate it, find duplicates and gaps, "
                           "and retrieve analytics through an API.", lifespan=lifespan)
+
+
+@app.get("/", include_in_schema=False)
+def dashboard():
+    return FileResponse(Path(__file__).with_name("dashboard.html"), media_type="text/html")
+
+
+@app.get("/sample.csv", include_in_schema=False)
+def sample_csv():
+    path = Path(__file__).resolve().parents[1] / "sample_data" / "sample_orders.csv"
+    return FileResponse(path, media_type="text/csv", filename=path.name)
 
 
 def _get_upload_or_404(db: Session, upload_id: int) -> Upload:
