@@ -1,43 +1,57 @@
-# Sales order processor
+# Dataset Quality API
 
-## Start the app
+A backend-only Python application that inspects arbitrary CSV and Excel tables and records findings in SQLite.
 
-Open PowerShell in the project folder. Install dependencies once, then start the server.
+## Run it
+
+From the extracted `dps` directory in PowerShell:
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m uvicorn app.main:app --reload
 ```
 
-Open [the dashboard](http://127.0.0.1:8000/), then click **Try sample data**. An empty database should save 59 of 66 sample rows, reject 5, and skip 2 duplicate IDs. If you already ran the sample, previously saved IDs are skipped too. Upload history lets you reopen the first results. Open [Swagger](http://127.0.0.1:8000/docs) to call the API directly.
-
-## Use your own file
-
-1. Put these headers in the first row of a UTF-8 CSV or the first sheet of an Excel workbook.
-   `order_id,customer_name,email,product,quantity,unit_price,order_date`
-2. Add `category` and `region` if available. Example row for just the required columns:
-   `ORD-1001,Ada Rao,ada@example.com,Notebook,2,12.50,2025-01-15`
-3. Choose a CSV, XLSX, or XLSM file and select **Process file**. The default size limit is 10 MB.
-4. Review the counts, then use **Show** to switch between cleaned orders, rejected-row errors, warnings, skipped duplicates, missing fields, and every finding. Use the source-row number to locate the input data. The table displays 10 results per page.
-5. Download the selected upload's issue log or view its JSON report. The Excel workbook summarizes all uploads.
-
-## What happens behind the dashboard
-
-- `app/dashboard.html` contains the browser interface with inline CSS and JavaScript. FastAPI serves it at `/` and serves the bundled sample at `/sample.csv`. The demo fetches that sample and uses the same multipart upload request as a file selected on your computer. It writes to the same SQLite database.
-- The form calls `POST /uploads` with one multipart field named `file`. The server checks size and format. The pipeline commits an upload audit entry before parsing so parsing failures can appear in upload history.
-- The ingestion service reads the first sheet for Excel, parses file values as text, and normalizes headers. It recognizes alternatives such as Qty, Price, and Date. It drops fully blank rows while keeping source-row references.
-- The cleaning service standardizes spaces and common empty markers, normalizes order IDs and email addresses, validates quantities, prices and dates, and calculates each line total from quantity and unit price. Blank optional values remain visible as warnings. An error on a required value blocks the row.
-- The pipeline checks order IDs in the file and against stored orders. Repeated IDs are skipped. Matching purchase details under different IDs are recorded as possible duplicates and may still be saved. The same upload can have several findings per source row.
-- SQLite stores file state and counters in `uploads`, accepted orders in `records`, and findings in `issues`. Each order ID has a database uniqueness constraint. SQLAlchemy supplies database sessions. The default database is `data_processing.db` in the server's working directory.
-- The dashboard loads `GET /uploads` for history and reads the selected upload's details and JSON report. The records table uses `GET /records?upload_id=...`. The findings table uses `GET /uploads/{id}/issues` and passes the selected severity or issue type to the server. Filenames, data values, and error text are rendered as text.
-- The analytics service computes saved order count, units, revenue and trends from stored records. The report also contains grouped analytics by category and region, monthly totals, product and customer rankings, and quality results. Individual upload reports include only the selected upload's saved records.
-- Sequence gaps are inferred from adjacent numeric IDs with matching prefixes. Large jumps create separate sequences using `MAX_GAP_SPAN` (default 50). An ID may appear as a gap if its input row was rejected. IDs beyond the observed endpoints require a separate source of expected IDs.
-- `DATABASE_URL` overrides the SQLite location and `MAX_UPLOAD_MB` overrides the upload size. The schema is designed for sales orders, and imports run synchronously. Dates with ambiguous numeric formats are parsed month-first. The app is intended to run locally.
-
-## Verify
+Use [Swagger API documentation](http://127.0.0.1:8000/docs) or call the API from a second PowerShell window. Swagger is generated API documentation.
 
 ```powershell
-python -m pytest -q
+$result = curl.exe -sS -F "file=@sample_data/example.csv" http://127.0.0.1:8000/inspections | ConvertFrom-Json
+$result.report | ConvertTo-Json -Depth 10
+curl.exe -sS "http://127.0.0.1:8000/inspections/$($result.id)/issues"
+curl.exe -sS -o quality-report.json "http://127.0.0.1:8000/inspections/$($result.id)/report"
 ```
 
-The dashboard workflow test checks the homepage and sample responses, imports the bundled CSV, then verifies persisted records, rejected rows, duplicate counts, a missing ID, and issue downloads. Other tests cover Excel, validation, exports, and API filters.
+The fictional sample contains five rows. CSV row 3 exactly matches row 2. Row 4 repeats the item ID with different stock and stays distinct. Row 5 has an empty location. The report shows five rows checked, one duplicate row flagged, and one missing cell flagged.
+
+## API
+
+| Method and path | Result |
+|---|---|
+| GET / | JSON service information and links |
+| GET /health | Confirms SQLite is reachable |
+| POST /inspections | Accepts multipart field `file`, returns inspection ID and summary, with HTTP 201 |
+| GET /inspections | Lists inspection metadata, newest first |
+| GET /inspections/{id} | Returns an inspection and its summary |
+| GET /inspections/{id}/issues | Lists flagged rows with their source positions |
+| GET /inspections/{id}/report | Downloads the summary as JSON |
+
+History and issues use `limit` and `offset`. The default limit is 50 and the maximum is 200. The issues route accepts `type=duplicate`, `type=missing_values`, or `type=invalid_row_width`. Missing inspection IDs return 404. Unsupported extensions return 415. Oversized files return 413. Unreadable files and invalid headers return 422. A file with otherwise valid headers can complete successfully and still have row-level findings.
+
+## Processing rules
+
+1. The server reads the multipart upload up to 10 MiB plus one byte. It parses comma-separated UTF-8 CSV files with optional BOM or Excel XLSX/XLSM workbooks. Excel worksheets are read independently, with empty worksheets skipped. Formulas are compared by formula text.
+2. Each table uses its first row as headers. Headers must be nonblank and unique after trimming surrounding space. Headers and source values are kept as parsed. Limits are 128 columns, 25,000 total data rows, and 500,000 total cells. Excel's ZIP entries have a separate 64 MiB expanded limit.
+3. A missing-value issue lists columns that are absent, empty or whitespace-only in that row. A string such as `NA` stays a literal value. A CSV row of the wrong width, or an Excel row with data beyond the named columns, also receives a width issue. No sequence gaps are inferred without a source of expected records.
+4. Duplicate checking compares the full parsed row within its own table. Case, spaces, column order and Excel cell types contribute to equality. CSV quotes delimit fields and are interpreted by the CSV parser. The first occurrence is the reference row. Subsequent exact matches are flagged with that row number. Rows with invalid width are flagged separately and excluded from duplicate comparison.
+5. Excel findings use worksheet row numbers. CSV findings use logical record numbers with header row 1. A quoted multiline CSV record uses one record number.
+6. Totals include rows inspected, duplicates, rows with missing values, missing cells and invalid-width rows. Each table also has missing counts per column. Categories can overlap because one row can trigger multiple flags.
+7. The API saves filenames, timestamps, column names, summary counts and issue details in `dataset_inspections.sqlite3`. It commits the summary and all issues in a single SQLite transaction. The database contains no uploaded files or cell values. A new upload receives its own inspection ID. Set `DATASET_DB` to choose another file path.
+8. Downloads contain the quality summary. The application leaves every input row and the original file unchanged. The issue API provides the underlying flags. The service runs locally and has no authentication.
+
+## Source files and verification
+
+- `app/main.py` defines the FastAPI routes, two SQLite tables, and persistence.
+- `app/inspection.py` parses CSV and Excel and applies the rules above.
+- `sample_data/example.csv` contains fictional inventory data.
+- `tests/test_app.py` verifies exact duplicates, blank fields, multiple Excel sheets, typed Excel values, invalid input, report downloads, and history after reopening the database.
+
+Run `python -m pytest -q` from the project directory.
