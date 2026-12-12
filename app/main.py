@@ -12,7 +12,7 @@ from uuid import uuid4
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
 
-from app.inspection import MAX_FILE_BYTES, InvalidDataset, encode, inspect_tables
+from app.inspection import MAX_FILE_BYTES, InvalidDataset, inspect_tables
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS inspections (
@@ -41,6 +41,7 @@ def connect(path):
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA foreign_keys = ON")
+        # Commit if the route succeeds. Roll back if a database write fails.
         with db:
             yield db
     finally:
@@ -66,7 +67,7 @@ def create_app(db_path=None):
         lifespan=lifespan,
     )
 
-    def find(db, inspection_id):
+    def get_saved_inspection(db, inspection_id):
         item = db.execute("SELECT * FROM inspections WHERE id = ?", (inspection_id,)).fetchone()
         if item is None:
             raise HTTPException(404, "Inspection not found.")
@@ -74,8 +75,12 @@ def create_app(db_path=None):
 
     @app.get("/")
     def index():
-        return {"service": "Dataset Quality API", "docs": "/docs",
-                "upload": "POST /inspections", "history": "/inspections"}
+        return {
+            "service": "Dataset Quality API",
+            "docs": "/docs",
+            "upload": "POST /inspections",
+            "history": "/inspections",
+        }
 
     @app.get("/health")
     def health():
@@ -96,16 +101,33 @@ def create_app(db_path=None):
             report, issues = inspect_tables(filename, content)
         except InvalidDataset as error:
             raise HTTPException(422, str(error)) from error
-        inspection = {"id": uuid4().hex, "filename": filename,
-                      "created_at": datetime.now(timezone.utc).isoformat(), "report": report}
+        inspection_id = uuid4().hex
+        created_at = datetime.now(timezone.utc).isoformat()
+        inspection = {
+            "id": inspection_id,
+            "filename": filename,
+            "created_at": created_at,
+            "report": report,
+        }
         with connect(path) as db:
-            db.execute("INSERT INTO inspections VALUES (?, ?, ?, ?)",
-                       (inspection["id"], filename, inspection["created_at"], encode(report)))
-            db.executemany("INSERT INTO inspection_issues VALUES (?, ?, ?, ?)",
-                           ((inspection["id"], i, issue["type"], encode(issue))
-                            for i, issue in enumerate(issues)))
-        return JSONResponse(inspection, status_code=201,
-                            headers={"Location": f"/inspections/{inspection['id']}"})
+            db.execute(
+                "INSERT INTO inspections (id, filename, created_at, report) VALUES (?, ?, ?, ?)",
+                (inspection_id, filename, created_at, json.dumps(report)),
+            )
+            issue_rows = (
+                (inspection_id, position, issue["type"], json.dumps(issue))
+                for position, issue in enumerate(issues)
+            )
+            db.executemany(
+                "INSERT INTO inspection_issues (inspection_id, position, type, details) "
+                "VALUES (?, ?, ?, ?)",
+                issue_rows,
+            )
+        return JSONResponse(
+            inspection,
+            status_code=201,
+            headers={"Location": f"/inspections/{inspection_id}"},
+        )
 
     @app.get("/inspections")
     def history(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0, le=2**63-1)):
@@ -119,17 +141,19 @@ def create_app(db_path=None):
     @app.get("/inspections/{inspection_id}")
     def detail(inspection_id: str):
         with connect(path) as db:
-            item = find(db, inspection_id)
+            item = get_saved_inspection(db, inspection_id)
         item["report"] = json.loads(item["report"])
         return item
 
     @app.get("/inspections/{inspection_id}/issues")
-    def list_issues(inspection_id: str,
-                    type: Literal["duplicate", "missing_values", "invalid_row_width"] | None = None,
-                    limit: int = Query(50, ge=1, le=200),
-                    offset: int = Query(0, ge=0, le=2**63-1)):
+    def list_issues(
+        inspection_id: str,
+        type: Literal["duplicate", "missing_values", "invalid_row_width"] | None = None,
+        limit: int = Query(50, ge=1, le=200),
+        offset: int = Query(0, ge=0, le=2**63 - 1),
+    ):
         with connect(path) as db:
-            find(db, inspection_id)
+            get_saved_inspection(db, inspection_id)
             if type is None:
                 where, params = "WHERE inspection_id = ?", (inspection_id,)
             else:
@@ -139,13 +163,17 @@ def create_app(db_path=None):
                 "SELECT details FROM inspection_issues " + where + " ORDER BY position LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
-        return {"items": [json.loads(row["details"]) for row in rows],
-                "total": total, "limit": limit, "offset": offset}
+        return {
+            "items": [json.loads(row["details"]) for row in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
     @app.get("/inspections/{inspection_id}/report")
     def download_report(inspection_id: str):
         with connect(path) as db:
-            item = find(db, inspection_id)
+            item = get_saved_inspection(db, inspection_id)
         return JSONResponse(
             json.loads(item["report"]),
             headers={"Content-Disposition": f'attachment; filename="inspection-{item["id"]}.json"'},
